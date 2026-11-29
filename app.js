@@ -1,7 +1,18 @@
+import "./config.js";
+import { createClient } from "@supabase/supabase-js";
+
+const config = window.APP_CONFIG;
+if (!config || !config.supabaseUrl || !config.publishableKey) {
+  throw new Error("Missing Supabase settings in config.js.");
+}
+const supabase = createClient(config.supabaseUrl, config.publishableKey);
+
 (() => {
   const DATABASE_NAME = "Scraps";
   const DATABASE_VERSION = 2;
   const PROJECTS_STORE = "projects";
+  const LOCAL_MIGRATION_KEY = "Scraps-supabase-migration-v1";
+  const SUPABASE_PROJECTS_TABLE = "scrapbook_projects";
   const LEGACY_STORAGE_KEY = "Scraps-projects-v1";
   const ACCOUNTS_STORAGE_KEY = "Scraps-local-accounts-v1";
   const SESSION_STORAGE_KEY = "Scraps-local-session-v1";
@@ -20,7 +31,6 @@
   let projects = [];
   let activeAccount = null;
   let authMode = "signup";
-  let databasePromise;
   let currentProject = null;
   let currentPageIndex = 0;
   let selectedItemId = null;
@@ -28,73 +38,87 @@
   let toastTimer;
   let saveTimer;
 
-  function openDatabase() {
-    if (!databasePromise) {
-      databasePromise = new Promise((resolve, reject) => {
-        const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
-        request.onupgradeneeded = () => {
-          if (!request.result.objectStoreNames.contains(PROJECTS_STORE)) {
-            request.result.createObjectStore(PROJECTS_STORE, { keyPath: "id" });
-          }
-        };
-        request.onsuccess = () => resolve(request.result);
-        request.onerror = () => reject(request.error || new Error("Could not open the scrapbook database."));
-        request.onblocked = () => reject(new Error("The scrapbook database is blocked by another open tab."));
-      });
-    }
-    return databasePromise;
-  }
-
-  function runTransaction(mode, operation) {
-    return openDatabase().then(db => new Promise((resolve, reject) => {
-      const transaction = db.transaction(PROJECTS_STORE, mode);
-      let result;
-      transaction.oncomplete = () => resolve(result);
-      transaction.onerror = () => reject(transaction.error || new Error("The scrapbook database transaction failed."));
-      transaction.onabort = () => reject(transaction.error || new Error("The scrapbook database transaction was aborted."));
-      try {
-        result = operation(transaction.objectStore(PROJECTS_STORE));
-        if (result && typeof result === "object" && "onsuccess" in result) {
-          const request = result;
-          request.onsuccess = () => { result = request.result; };
+  async function readLocalProjectsForMigration() {
+    const saved = await new Promise((resolve, reject) => {
+      const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
+      request.onupgradeneeded = () => {
+        if (!request.result.objectStoreNames.contains(PROJECTS_STORE)) {
+          request.result.createObjectStore(PROJECTS_STORE, { keyPath: "id" });
         }
-      } catch (error) {
-        transaction.abort();
-        reject(error);
-      }
-    }));
-  }
-
-  async function loadProjects() {
-    const saved = await runTransaction("readonly", store => store.getAll());
+      };
+      request.onsuccess = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(PROJECTS_STORE)) {
+          db.close();
+          resolve([]);
+          return;
+        }
+        const transaction = db.transaction(PROJECTS_STORE, "readonly");
+        const readRequest = transaction.objectStore(PROJECTS_STORE).getAll();
+        readRequest.onsuccess = () => {
+          db.close();
+          resolve(readRequest.result);
+        };
+        readRequest.onerror = () => {
+          db.close();
+          reject(readRequest.error || new Error("Could not read locally saved scrapbooks."));
+        };
+      };
+      request.onerror = () => reject(request.error || new Error("Could not open the local scrapbook database."));
+      request.onblocked = () => reject(new Error("The local scrapbook database is blocked by another open tab."));
+    });
     const validProjects = saved.filter(project => project && typeof project.id === "string" && Array.isArray(project.pages));
     if (validProjects.length) return validProjects;
 
-    let legacy;
-    try {
-      legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
-    } catch (error) {
-      console.error("Could not check for older saved scrapbooks.", error);
-      return [];
-    }
+    const legacy = localStorage.getItem(LEGACY_STORAGE_KEY);
     if (!legacy) return [];
-    let imported;
+    let parsed;
     try {
-      const parsed = JSON.parse(legacy);
-      imported = Array.isArray(parsed) ? parsed.filter(project => project && typeof project.id === "string" && Array.isArray(project.pages)) : [];
+      parsed = JSON.parse(legacy);
     } catch (error) {
-      console.error("Could not import older saved scrapbooks.", error);
-      return [];
+      console.error("Could not parse older saved scrapbooks.", error);
+      throw new Error("The older saved scrapbook data is not valid JSON.");
     }
-    if (imported.length) {
-      await runTransaction("readwrite", store => imported.forEach(project => store.put(project)));
+    return Array.isArray(parsed)
+      ? parsed.filter(project => project && typeof project.id === "string" && Array.isArray(project.pages))
+      : [];
+  }
+
+  async function migrateLocalProjects() {
+    if (localStorage.getItem(LOCAL_MIGRATION_KEY) === "complete") return;
+    const localProjects = await readLocalProjectsForMigration();
+    if (localProjects.length) {
+      const { error } = await supabase
+        .from(SUPABASE_PROJECTS_TABLE)
+        .upsert(
+          localProjects.map(project => ({ id: project.id, project_data: project })),
+          { onConflict: "id", ignoreDuplicates: true }
+        );
+      if (error) throw new Error(`Could not migrate local scrapbooks to Supabase: ${error.message}`);
     }
-    try {
-      localStorage.removeItem(LEGACY_STORAGE_KEY);
-    } catch (error) {
-      console.error("Could not remove the migrated scrapbook data.", error);
-    }
-    return imported;
+    localStorage.setItem(LOCAL_MIGRATION_KEY, "complete");
+  }
+
+  async function loadProjects() {
+    await migrateLocalProjects();
+    const { data, error } = await supabase
+      .from(SUPABASE_PROJECTS_TABLE)
+      .select("project_data");
+    if (error) throw new Error(`Could not load scrapbooks from Supabase: ${error.message}`);
+    return data
+      .map(row => row.project_data)
+      .filter(project => project && typeof project.id === "string" && Array.isArray(project.pages));
+  }
+
+  async function persistProjects(projects, options) {
+    if (!projects.length) return;
+    const { error } = await supabase
+      .from(SUPABASE_PROJECTS_TABLE)
+      .upsert(
+        projects.map(project => ({ id: project.id, project_data: project })),
+        options
+      );
+    if (error) throw new Error(`Could not save scrapbooks to Supabase: ${error.message}`);
   }
 
   function readAccounts() {
@@ -169,10 +193,10 @@
       writeAccounts([...accounts, account]);
       localStorage.setItem(SESSION_STORAGE_KEY, account.id);
       if (legacyProjects.length) {
-        await runTransaction("readwrite", store => legacyProjects.forEach(project => {
+        legacyProjects.forEach(project => {
           project.ownerId = account.id;
-          store.put(project);
-        }));
+        });
+        await persistProjects(legacyProjects);
         projectsAssigned = true;
       }
       await enterAccount(account);
@@ -181,10 +205,10 @@
       projects = [];
       if (projectsAssigned) {
         try {
-          await runTransaction("readwrite", store => legacyProjects.forEach(project => {
+          legacyProjects.forEach(project => {
             delete project.ownerId;
-            store.put(project);
-          }));
+          });
+          await persistProjects(legacyProjects);
         } catch (rollbackError) {
           console.error("Could not restore project ownership after account creation failed.", rollbackError);
         }
@@ -272,7 +296,7 @@
     if (!activeAccount || project.ownerId !== activeAccount.id) {
       return Promise.reject(new Error("Cannot save a project outside the signed-in account."));
     }
-    return runTransaction("readwrite", store => store.put(project));
+    return persistProjects([project]);
   }
 
   function scheduleSave() {
@@ -283,11 +307,11 @@
       if (!project) return;
       try {
         await saveProject(project);
-        $("#save-status").innerHTML = "<i></i> Saved privately";
+        $("#save-status").innerHTML = "<i></i> Saved to cloud";
       } catch (error) {
         console.error("Could not save scrapbook data.", error);
         $("#save-status").textContent = "Could not save";
-        showToast("Could not save this scrapbook to the local database.");
+        showToast("Could not save this scrapbook to Supabase.");
       }
     }, 250);
   }
@@ -383,12 +407,16 @@
     const project = projects.find(entry => entry.id === projectId);
     if (!project || !confirm(`Delete "${project.title || "Untitled scrapbook"}" and all of its pages and photos? This cannot be undone.`)) return;
     try {
-      await runTransaction("readwrite", store => store.delete(projectId));
+      const { error } = await supabase
+        .from(SUPABASE_PROJECTS_TABLE)
+        .delete()
+        .eq("id", projectId);
+      if (error) throw new Error(`Could not delete scrapbook from Supabase: ${error.message}`);
       projects = projects.filter(entry => entry.id !== projectId);
       renderGallery();
     } catch (error) {
       console.error("Could not delete scrapbook.", error);
-      showToast("Could not delete this project from the local database.");
+      showToast("Could not delete this project from Supabase.");
     }
   }
 
@@ -470,7 +498,7 @@
         submit.disabled = false;
         submit.textContent = "Start project";
         console.error("Could not create scrapbook.", error);
-        showToast("Could not create a scrapbook in the local database.");
+        showToast("Could not create a scrapbook in Supabase.");
       });
     });
   }
@@ -941,10 +969,10 @@
     currentProject.updatedAt = new Date().toISOString();
     try {
       await saveProject(currentProject);
-      $("#save-status").innerHTML = "<i></i> Saved privately";
+      $("#save-status").innerHTML = "<i></i> Saved to cloud";
     } catch (error) {
       console.error("Could not save scrapbook data.", error);
-      showToast("Could not save this scrapbook to the local database.");
+      showToast("Could not save this scrapbook to Supabase.");
     }
     currentProject = null;
     editorView.classList.add("hidden");
@@ -1011,7 +1039,7 @@
   });
   $("#new-project-button").disabled = true;
   initializeApplication().catch(error => {
-    console.error("Could not initialize local accounts.", error);
-    showToast("Could not access local account storage. Check browser storage permissions.");
+    console.error("Could not initialize the application.", error);
+    showToast("Could not connect to Supabase. Check the configuration and database table.");
   });
 })();
