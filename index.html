@@ -11,12 +11,36 @@
     <div id="app" class="auth-screen">
       <header class="topbar">
         <a class="brand" href="#" id="home-link" aria-label="Scraps home">
-          <span class="brand-mark" aria-hidden="true">lf</span>
+          <span class="brand-mark" aria-hidden="true">S</span>
           <span>Scraps<span class="brand-period">.</span></span>
         </a>
         <div class="topbar-right">
           <span class="privacy-note"><span class="lock-icon" aria-hidden="true">⌑</span> cloud is public for now</span>
-          <button class="avatar" id="account-button" aria-label="Sign out">a</button>
+          <div class="account-menu">
+            <button class="avatar" id="account-button" type="button" aria-label="Open profile menu" aria-haspopup="menu" aria-expanded="false">
+              <span id="account-avatar-letter">A</span>
+              <img id="account-avatar-image" alt="" hidden>
+            </button>
+            <div class="account-dropdown hidden" id="account-dropdown" role="menu" aria-label="Profile menu">
+              <div class="profile-heading">
+                <span class="profile-avatar-large" id="profile-avatar-large">A</span>
+                <div><strong id="profile-email"></strong><span>Scraps profile</span></div>
+              </div>
+              <form id="profile-username-form" class="profile-username-form">
+                <label for="profile-username">USERNAME</label>
+                <div><input id="profile-username" name="username" type="text" minlength="3" maxlength="24" pattern="[A-Za-z0-9._\-]{3,24}" required><button type="submit">Save</button></div>
+              </form>
+              <label class="profile-photo-control" for="profile-photo-input">Change profile picture</label>
+              <input id="profile-photo-input" type="file" accept="image/*" hidden>
+              <div class="profile-stats" aria-label="Profile statistics">
+                <div><strong id="profile-project-count">0</strong><span>Projects</span></div>
+                <div><strong id="profile-page-count">0</strong><span>Pages</span></div>
+                <div><strong id="profile-photo-count">0</strong><span>Photos</span></div>
+              </div>
+              <p class="profile-join-date">Joined <span id="profile-join-date"></span></p>
+              <button class="profile-logout" id="profile-logout" type="button" role="menuitem">Log out</button>
+            </div>
+          </div>
         </div>
       </header>
 
@@ -31,11 +55,14 @@
               <button class="auth-tab" id="login-tab" type="button" role="tab" aria-selected="false" data-auth-mode="login">Log in</button>
             </div>
             <form id="auth-form" role="tabpanel" aria-labelledby="signup-tab">
-              <label for="auth-username">USERNAME</label>
-              <input id="auth-username" name="username" type="text" minlength="3" maxlength="24" pattern="[A-Za-z0-9._\-]{3,24}" autocomplete="username" placeholder="Choose a username" required>
+              <div id="auth-username-field">
+                <label for="auth-username">USERNAME</label>
+                <input id="auth-username" name="username" type="text" minlength="3" maxlength="24" pattern="[A-Za-z0-9._\-]{3,24}" autocomplete="username" placeholder="Choose a username" required>
+              </div>
+              <label for="auth-email">EMAIL</label>
+              <input id="auth-email" name="email" type="email" autocomplete="email" placeholder="you@example.com" required>
               <label for="auth-password">PASSWORD</label>
               <input id="auth-password" name="password" type="password" autocomplete="current-password" placeholder="At least 8 characters" minlength="8" required>
-              <p class="auth-prototype-note">Sign-in is still stored in this browser. Cloud scrapbook data is currently accessible to anyone with the app's public key; don't use private data until authentication and database policies are enabled.</p>
               <button class="button button-dark auth-submit" id="auth-submit" type="submit">Create account</button>
             </form>
           </div>
@@ -59,6 +86,7 @@
             <div class="editor-project-name">
               <span id="editor-title">My scrapbook</span>
               <span class="save-status" id="save-status"><i></i> Saved to cloud</span>
+              <button class="view-scrapbook-button" id="view-scrapbook-button" type="button">View scrapbook</button>
             </div>
             <button class="button button-dark editor-add-page-top" id="add-page-top"><span class="plus">+</span> Add page</button>
           </div>
@@ -90,6 +118,18 @@
                 <button class="page-color-swatch" data-page-color="#efe4df" style="--swatch:#efe4df" aria-label="Blush"></button>
                 <button class="page-color-swatch" data-page-color="#dfe7f2" style="--swatch:#dfe7f2" aria-label="Sky"></button>
               </div>
+              <div class="palette-custom-row">
+                <label class="palette-wheel" for="page-custom-color" title="Choose any color">
+                  <span aria-hidden="true">+</span>
+                  <input id="page-custom-color" type="color" value="#fcfaf4" aria-label="Choose a custom page color">
+                </label>
+                <span>Custom color</span>
+              </div>
+              <div class="saved-colors-heading">
+                <span>SAVED COLORS</span>
+                <button id="save-page-color" type="button" title="Save current color">+</button>
+              </div>
+              <div class="saved-colors" id="saved-page-colors" aria-label="Saved page colors"></div>
               <div class="rail-hint"><span>✦</span><p>Tip: drag anything on your page to make it yours.</p></div>
             </aside>
             <section class="workspace">
@@ -162,6 +202,21 @@
                 <input id="image-width" type="range" min="80" max="520" value="240">
                 <div class="control-row"><span>Height</span><span id="image-height-value">180 px</span></div>
                 <input id="image-height" type="range" min="70" max="440" value="180">
+                <label class="control-label">SHAPE</label>
+                <div class="image-shape-picker" id="image-shape-picker" aria-label="Choose image shape">
+                  <button class="image-shape-option selected" type="button" data-image-shape="rectangle" aria-label="Rectangle"><span class="shape-preview shape-rectangle"></span><small>Rectangle</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="rounded" aria-label="Rounded rectangle"><span class="shape-preview shape-rounded"></span><small>Rounded</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="circle" aria-label="Circle"><span class="shape-preview shape-circle"></span><small>Circle</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="arch" aria-label="Arch"><span class="shape-preview shape-arch"></span><small>Arch</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="heart" aria-label="Heart"><span class="shape-preview shape-heart"></span><small>Heart</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="ticket" aria-label="Ticket"><span class="shape-preview shape-ticket"></span><small>Ticket</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="oval" aria-label="Oval"><span class="shape-preview shape-oval"></span><small>Oval</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="diamond" aria-label="Diamond"><span class="shape-preview shape-diamond"></span><small>Diamond</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="star" aria-label="Star"><span class="shape-preview shape-star"></span><small>Star</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="flower" aria-label="Flower"><span class="shape-preview shape-flower"></span><small>Flower</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="scallop" aria-label="Scalloped"><span class="shape-preview shape-scallop"></span><small>Scallop</small></button>
+                  <button class="image-shape-option" type="button" data-image-shape="blob" aria-label="Blob"><span class="shape-preview shape-blob"></span><small>Blob</small></button>
+                </div>
                 <div class="image-actions"><button class="button button-light" id="crop-image-button">✂&nbsp; Crop photo</button><button class="delete-element-button" id="delete-image-button">⌫ &nbsp; Delete photo</button></div>
               </div>
             </aside>

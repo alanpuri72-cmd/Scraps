@@ -5,6 +5,7 @@ const config = window.APP_CONFIG;
 if (!config || !config.supabaseUrl || !config.publishableKey) {
   throw new Error("Missing Supabase settings in config.js.");
 }
+
 const supabase = createClient(config.supabaseUrl, config.publishableKey);
 
 (() => {
@@ -14,8 +15,9 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   const LOCAL_MIGRATION_KEY = "Scraps-supabase-migration-v1";
   const SUPABASE_PROJECTS_TABLE = "scrapbook_projects";
   const LEGACY_STORAGE_KEY = "Scraps-projects-v1";
-  const ACCOUNTS_STORAGE_KEY = "Scraps-local-accounts-v1";
-  const SESSION_STORAGE_KEY = "Scraps-local-session-v1";
+  const LEGACY_ACCOUNTS_KEY = "Scraps-local-accounts-v1";
+  const LEGACY_SESSION_KEY = "Scraps-local-session-v1";
+  const SAVED_PAGE_COLORS_KEY = "Scraps-saved-page-colors-v1";
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
   const appRoot = $("#app");
@@ -35,6 +37,8 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   let currentPageIndex = 0;
   let selectedItemId = null;
   let zoom = 1;
+  let workSessionStartedAt = null;
+  let scrapbookViewerPageIndex = 0;
   let toastTimer;
   let saveTimer;
 
@@ -121,157 +125,187 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     if (error) throw new Error(`Could not save scrapbooks to Supabase: ${error.message}`);
   }
 
-  function readAccounts() {
-    const storedAccounts = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
-    if (!storedAccounts) return [];
+  function findLegacyAccount(username) {
+    if (!username) return null;
+    const storedAccounts = localStorage.getItem(LEGACY_ACCOUNTS_KEY);
+    if (!storedAccounts) return null;
     let accounts;
     try {
       accounts = JSON.parse(storedAccounts);
     } catch (error) {
-      console.error("Could not parse saved local accounts.", error);
-      throw new Error("The saved local account list is not valid JSON.");
+      console.error("Could not read the previous local account list.", error);
+      throw new Error("Could not migrate the previous local account.");
     }
-    if (!Array.isArray(accounts)) throw new Error("The saved local account list has an invalid format.");
-    if (accounts.some(account =>
-      !account ||
-      typeof account.id !== "string" ||
-      typeof account.username !== "string" ||
-      typeof account.normalizedUsername !== "string" ||
-      typeof account.passwordSalt !== "string" ||
-      typeof account.passwordHash !== "string"
-    )) throw new Error("The saved local account list contains an invalid account record.");
-    return accounts;
-  }
-
-  function writeAccounts(accounts) {
-    localStorage.setItem(ACCOUNTS_STORAGE_KEY, JSON.stringify(accounts));
-  }
-
-  function encodeBase64(bytes) {
-    return btoa(String.fromCharCode(...bytes));
-  }
-
-  function decodeBase64(value) {
-    return Uint8Array.from(atob(value), character => character.charCodeAt(0));
-  }
-
-  async function derivePasswordHash(password, salt) {
-    if (!crypto.subtle) throw new Error("Password hashing is unavailable in this browser context.");
-    const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
-    const hash = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 210000 }, material, 256);
-    return encodeBase64(new Uint8Array(hash));
-  }
-
-  function sameHash(first, second) {
-    if (first.length !== second.length) return false;
-    let difference = 0;
-    for (let index = 0; index < first.length; index++) difference |= first.charCodeAt(index) ^ second.charCodeAt(index);
-    return difference === 0;
-  }
-
-  async function createLocalAccount(username, password) {
-    const accounts = readAccounts();
+    if (!Array.isArray(accounts)) throw new Error("The previous local account list has an invalid format.");
     const normalizedUsername = username.trim().toLocaleLowerCase();
-    if (accounts.some(account => account.normalizedUsername === normalizedUsername)) {
-      throw new Error("That username is already in use on this browser.");
-    }
-
-    const account = {
-      id: makeId(),
-      username: username.trim(),
-      normalizedUsername,
-      passwordSalt: encodeBase64(crypto.getRandomValues(new Uint8Array(16))),
-      passwordHash: ""
-    };
-    account.passwordHash = await derivePasswordHash(password, decodeBase64(account.passwordSalt));
-
-    const priorAccounts = localStorage.getItem(ACCOUNTS_STORAGE_KEY);
-    const priorSession = localStorage.getItem(SESSION_STORAGE_KEY);
-    const legacyProjects = accounts.length === 0 ? (await loadProjects()).filter(project => !project.ownerId) : [];
-    let projectsAssigned = false;
-    try {
-      writeAccounts([...accounts, account]);
-      localStorage.setItem(SESSION_STORAGE_KEY, account.id);
-      if (legacyProjects.length) {
-        legacyProjects.forEach(project => {
-          project.ownerId = account.id;
-        });
-        await persistProjects(legacyProjects);
-        projectsAssigned = true;
-      }
-      await enterAccount(account);
-    } catch (error) {
-      activeAccount = null;
-      projects = [];
-      if (projectsAssigned) {
-        try {
-          legacyProjects.forEach(project => {
-            delete project.ownerId;
-          });
-          await persistProjects(legacyProjects);
-        } catch (rollbackError) {
-          console.error("Could not restore project ownership after account creation failed.", rollbackError);
-        }
-      }
-      if (priorAccounts === null) localStorage.removeItem(ACCOUNTS_STORAGE_KEY);
-      else localStorage.setItem(ACCOUNTS_STORAGE_KEY, priorAccounts);
-      if (priorSession === null) localStorage.removeItem(SESSION_STORAGE_KEY);
-      else localStorage.setItem(SESSION_STORAGE_KEY, priorSession);
-      throw error;
-    }
+    return accounts.find(account =>
+      account &&
+      typeof account.id === "string" &&
+      account.normalizedUsername === normalizedUsername
+    ) || null;
   }
 
-  async function authenticateLocalAccount(username, password) {
-    const normalizedUsername = username.trim().toLocaleLowerCase();
-    const account = readAccounts().find(entry => entry.normalizedUsername === normalizedUsername);
-    if (!account) throw new Error("Incorrect username or password.");
-    let passwordHash;
-    try {
-      passwordHash = await derivePasswordHash(password, decodeBase64(account.passwordSalt));
-    } catch (error) {
-      console.error("Could not verify the local account password.", error);
-      throw new Error("Could not verify the password in this browser.");
+  function removeLegacyAccount(accountId) {
+    const storedAccounts = localStorage.getItem(LEGACY_ACCOUNTS_KEY);
+    if (storedAccounts) {
+      const accounts = JSON.parse(storedAccounts).filter(account => account?.id !== accountId);
+      if (accounts.length) localStorage.setItem(LEGACY_ACCOUNTS_KEY, JSON.stringify(accounts));
+      else localStorage.removeItem(LEGACY_ACCOUNTS_KEY);
     }
-    if (!sameHash(passwordHash, account.passwordHash)) throw new Error("Incorrect username or password.");
-    localStorage.setItem(SESSION_STORAGE_KEY, account.id);
-    try {
-      await enterAccount(account);
-    } catch (error) {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
-      throw error;
+    if (localStorage.getItem(LEGACY_SESSION_KEY) === accountId) {
+      localStorage.removeItem(LEGACY_SESSION_KEY);
     }
   }
 
   async function enterAccount(account) {
     const allProjects = await loadProjects();
+    const legacyAccount = findLegacyAccount(account.user_metadata?.username);
+    if (legacyAccount) {
+      const legacyProjects = allProjects.filter(project => project.ownerId === legacyAccount.id);
+      legacyProjects.forEach(project => {
+        project.ownerId = account.id;
+      });
+      await persistProjects(legacyProjects);
+      removeLegacyAccount(legacyAccount.id);
+    }
     activeAccount = account;
     projects = allProjects.filter(project => project.ownerId === account.id);
     appRoot.classList.remove("auth-screen");
     authView.classList.add("hidden");
     editorView.classList.add("hidden");
     galleryView.classList.remove("hidden");
-    $("#account-button").textContent = account.username.slice(0, 1).toLocaleUpperCase();
-    $("#account-button").setAttribute("aria-label", `Sign out ${account.username}`);
-    $("#account-button").title = `Sign out ${account.username}`;
+    updateProfileMenu();
     $("#new-project-button").disabled = false;
     $("#auth-form").reset();
+    $("#auth-submit").disabled = false;
     renderGallery();
   }
 
-  async function initializeApplication() {
-    const accounts = readAccounts();
-    const sessionAccountId = localStorage.getItem(SESSION_STORAGE_KEY);
-    const account = accounts.find(entry => entry.id === sessionAccountId);
-    if (account) {
-      await enterAccount(account);
-    } else if (sessionAccountId) {
-      localStorage.removeItem(SESSION_STORAGE_KEY);
+  function updateProfileMenu() {
+    if (!activeAccount) return;
+    const username = activeAccount.user_metadata?.username || activeAccount.email || "Account";
+    const avatarUrl = activeAccount.user_metadata?.avatar_url;
+    const accountAvatarLetter = $("#account-avatar-letter");
+    const accountAvatarImage = $("#account-avatar-image");
+    accountAvatarLetter.textContent = username.slice(0, 1).toLocaleUpperCase();
+    accountAvatarLetter.hidden = Boolean(avatarUrl);
+    accountAvatarImage.hidden = !avatarUrl;
+    accountAvatarImage.src = avatarUrl || "";
+    $("#account-button").setAttribute("aria-label", `Open profile menu for ${username}`);
+    $("#account-button").title = `Profile for ${username}`;
+    $("#profile-email").textContent = activeAccount.email || username;
+    $("#profile-username").value = activeAccount.user_metadata?.username || "";
+    const profileAvatar = $("#profile-avatar-large");
+    profileAvatar.textContent = username.slice(0, 1).toLocaleUpperCase();
+    if (avatarUrl) {
+      profileAvatar.innerHTML = `<img src="${escapeHtml(avatarUrl)}" alt="">`;
     }
+    const joinedAt = activeAccount.created_at ? new Date(activeAccount.created_at) : null;
+    $("#profile-join-date").textContent = joinedAt && !Number.isNaN(joinedAt.getTime())
+      ? joinedAt.toLocaleDateString(undefined, { year: "numeric", month: "long", day: "numeric" })
+      : "recently";
+    updateProfileStats();
+  }
+
+  function updateProfileStats() {
+    const pageCount = projects.reduce((count, project) => count + (project.pages?.length || 0), 0);
+    const photoCount = projects.reduce((count, project) =>
+      count + (project.pages || []).reduce((pageCount, page) =>
+        pageCount + (page.items || []).filter(item => item.type === "image").length, 0), 0);
+    $("#profile-project-count").textContent = projects.length;
+    $("#profile-page-count").textContent = pageCount;
+    $("#profile-photo-count").textContent = photoCount;
+  }
+
+  function closeProfileMenu() {
+    $("#account-dropdown").classList.add("hidden");
+    $("#account-button").setAttribute("aria-expanded", "false");
+  }
+
+  async function saveProfileUsername(event) {
+    event.preventDefault();
+    const username = $("#profile-username").value.trim();
+    if (!/^[a-zA-Z0-9._-]{3,24}$/.test(username)) {
+      showToast("Use 3–24 letters, numbers, periods, underscores, or hyphens.");
+      return;
+    }
+    const submit = $("button[type='submit']", event.currentTarget);
+    submit.disabled = true;
+    try {
+      const { data, error } = await supabase.auth.updateUser({
+        data: { ...activeAccount.user_metadata, username }
+      });
+      if (error) throw error;
+      activeAccount = data.user;
+      updateProfileMenu();
+      showToast("Username updated.");
+    } catch (error) {
+      console.error("Could not update the profile username.", error);
+      showToast(error.message || "Could not update your username.");
+    } finally {
+      submit.disabled = false;
+    }
+  }
+
+  function resizeProfilePicture(file) {
+    return new Promise((resolve, reject) => {
+      if (!file.type.startsWith("image/")) {
+        reject(new Error("Choose an image file."));
+        return;
+      }
+      const objectUrl = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        URL.revokeObjectURL(objectUrl);
+        const size = 240;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const context = canvas.getContext("2d");
+        const scale = Math.max(size / image.naturalWidth, size / image.naturalHeight);
+        const width = image.naturalWidth * scale;
+        const height = image.naturalHeight * scale;
+        context.drawImage(image, (size - width) / 2, (size - height) / 2, width, height);
+        resolve(canvas.toDataURL("image/jpeg", .82));
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(objectUrl);
+        reject(new Error("Could not read that image."));
+      };
+      image.src = objectUrl;
+    });
+  }
+
+  async function saveProfilePicture(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const avatarUrl = await resizeProfilePicture(file);
+      const { data, error } = await supabase.auth.updateUser({
+        data: { ...activeAccount.user_metadata, avatar_url: avatarUrl }
+      });
+      if (error) throw error;
+      activeAccount = data.user;
+      updateProfileMenu();
+      showToast("Profile picture updated.");
+    } catch (error) {
+      console.error("Could not update the profile picture.", error);
+      showToast(error.message || "Could not update your profile picture.");
+    } finally {
+      event.target.value = "";
+    }
+  }
+
+  async function initializeApplication() {
+    const { data, error } = await supabase.auth.getSession();
+    if (error) throw new Error(`Could not check Supabase sign-in: ${error.message}`);
+    if (data.session?.user) await enterAccount(data.session.user);
   }
 
   async function signOut() {
     clearTimeout(saveTimer);
     if (currentProject) {
+      accumulateProjectWork();
       currentProject.updatedAt = new Date().toISOString();
       try {
         await saveProject(currentProject);
@@ -281,7 +315,12 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
         return;
       }
     }
-    localStorage.removeItem(SESSION_STORAGE_KEY);
+    const { error } = await supabase.auth.signOut();
+    if (error) {
+      console.error("Could not sign out of Supabase.", error);
+      showToast("Could not sign out. Please try again.");
+      return;
+    }
     activeAccount = null;
     currentProject = null;
     projects = [];
@@ -334,20 +373,20 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   function renderGallery() {
     projects.sort((first, second) => new Date(second.updatedAt || second.createdAt || 0) - new Date(first.updatedAt || first.createdAt || 0));
     $("#project-count").textContent = projects.length;
+    updateProfileStats();
     projectsGrid.innerHTML = projects.map(project => {
-      const firstImage = project.pages.flatMap(page => page.items || []).find(item => item.type === "image");
-      const firstText = project.pages.flatMap(page => page.items || []).find(item => item.type === "text");
       const title = escapeHtml(project.title || "Untitled scrapbook");
-      const cover = firstImage
-        ? `<img src="${photoSource(project, firstImage)}" alt="">`
-        : `<div class="cover-placeholder"><span>✿</span></div>`;
-      const caption = firstText ? escapeHtml(firstText.text).slice(0, 40) : "little moments";
+      const cover = renderProjectCover(project);
+      const created = formatProjectDate(project.createdAt);
+      const opened = formatProjectDate(project.lastOpenedAt || project.updatedAt);
+      const worked = formatWorkedHours(project.workedMs || 0);
       return `<article class="project-card" data-project-id="${escapeHtml(project.id)}">
-        <button class="project-open-button" type="button" aria-label="Open ${title}">
-          <div class="project-cover"><span class="cover-tape"></span><div class="project-cover-inner">${cover}<span class="cover-caption">${caption}</span></div></div>
-          <div class="project-meta"><div><h3>${title}</h3><p>${project.pages.length} ${project.pages.length === 1 ? "page" : "pages"} · edited ${relativeDate(project.updatedAt)}</p></div><span class="project-arrow">↗</span></div>
+        <button class="project-open-button" type="button" aria-label="Edit ${title}">
+          <div class="project-cover"><div class="project-cover-inner">${cover}</div><div class="project-hover-info"><span>Created ${created}</span><span>Last opened ${opened}</span><span>${worked} hours worked</span></div></div>
+          <div class="project-meta"><div><h3>${title}</h3><p>${project.pages.length} ${project.pages.length === 1 ? "page" : "pages"}</p></div><span class="project-arrow">↗</span></div>
         </button>
         <div class="project-actions">
+          <button class="project-action-button project-view-button" type="button" data-project-action="view" aria-label="View ${title} as a scrapbook">View</button>
           <button class="project-action-button" type="button" data-project-action="rename" aria-label="Rename ${title}">Rename</button>
           <button class="project-action-button project-delete-button" type="button" data-project-action="delete" aria-label="Delete ${title}">Delete</button>
         </div>
@@ -359,10 +398,35 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     $$(".project-action-button").forEach(button => {
       button.addEventListener("click", () => {
         const projectId = button.closest(".project-card").dataset.projectId;
-        if (button.dataset.projectAction === "rename") openRenameModal(projectId);
+        if (button.dataset.projectAction === "view") openScrapbookViewer(projectId);
+        else if (button.dataset.projectAction === "rename") openRenameModal(projectId);
         else deleteProject(projectId);
       });
     });
+  }
+
+  function renderProjectCover(project, pageIndex = 0) {
+    const page = project.pages?.[pageIndex];
+    if (!page) return `<div class="cover-placeholder"><span>✿</span></div>`;
+    const items = (page.items || []).map(item => {
+      const position = `left:${item.x}%;top:${item.y}%;width:${item.width}%;height:${item.height}%`;
+      if (item.type === "image") {
+        return `<div class="cover-page-item image-shape-${item.shape || "rectangle"}" style="${position}"><img src="${escapeHtml(photoSource(project, item))}" alt=""></div>`;
+      }
+      return `<div class="cover-page-item cover-text" style="${position};font-family:${fontStack(item.font)};font-size:${Math.max(8, (item.fontSize || 28) * .55)}px;color:${escapeHtml(item.color || "#303b2e")};text-align:${item.align || "center"};font-weight:${item.type === "sticker" ? "700" : "400"}">${escapeHtml(item.text)}</div>`;
+    }).join("");
+    return `<div class="cover-page" style="background:${escapeHtml(page.backgroundColor || "#fcfaf4")}">${items}</div>`;
+  }
+
+  function formatProjectDate(timestamp) {
+    const date = new Date(timestamp || Date.now());
+    return Number.isNaN(date.getTime())
+      ? "Unknown"
+      : date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+  }
+
+  function formatWorkedHours(milliseconds) {
+    return (milliseconds / 3600000).toFixed(1);
   }
 
   function openRenameModal(projectId) {
@@ -431,6 +495,10 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     $("#login-tab").tabIndex = isSignup ? -1 : 0;
     $("#auth-form").setAttribute("aria-labelledby", isSignup ? "signup-tab" : "login-tab");
     $("#auth-title").innerHTML = isSignup ? "Welcome to<br><em>Scraps.</em>" : "Welcome<br><em>back.</em>";
+    $("#auth-username-field").classList.toggle("hidden", !isSignup);
+    $("#auth-username").disabled = !isSignup;
+    $("#auth-username").required = isSignup;
+    $("#auth-email").setAttribute("autocomplete", isSignup ? "email" : "username");
     $("#auth-password").setAttribute("placeholder", isSignup ? "At least 8 characters" : "Your password");
     $("#auth-password").setAttribute("autocomplete", isSignup ? "new-password" : "current-password");
     $("#auth-password").minLength = isSignup ? 8 : 1;
@@ -440,6 +508,7 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   async function handleAuthentication(event) {
     event.preventDefault();
     const username = $("#auth-username").value.trim();
+    const email = $("#auth-email").value.trim();
     const password = $("#auth-password").value;
     if (authMode === "signup" && !/^[a-zA-Z0-9._-]{3,24}$/.test(username)) {
       showToast("Use 3–24 letters, numbers, periods, underscores, or hyphens for your username.");
@@ -450,13 +519,32 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     submit.disabled = true;
     submit.textContent = authMode === "signup" ? "Creating account…" : "Logging in…";
     try {
-      if (authMode === "signup") await createLocalAccount(username, password);
-      else await authenticateLocalAccount(username, password);
-    } catch (error) {
-      if (error.message !== "Incorrect username or password." && error.message !== "That username is already in use on this browser.") {
-        console.error("Could not complete local account authentication.", error);
+      if (authMode === "signup") {
+        const { data, error } = await supabase.auth.signUp({
+          email,
+          password,
+          options: {
+            data: { username },
+            emailRedirectTo: `${window.location.origin}${window.location.pathname}`
+          }
+        });
+        if (error) throw error;
+        if (data.session?.user) {
+          await enterAccount(data.session.user);
+        } else {
+          $("#auth-form").reset();
+          setAuthMode("login");
+          showToast("Check your email and click the confirmation link. It will bring you back to Scraps.");
+          submit.disabled = false;
+        }
+      } else {
+        const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+        await enterAccount(data.user);
       }
-      showToast(error.message || "Could not access local account storage.");
+    } catch (error) {
+      console.error("Could not complete Supabase authentication.", error);
+      showToast(error.message || "Could not complete sign-in with Supabase.");
       submit.disabled = false;
       submit.textContent = authMode === "signup" ? "Create account" : "Log in";
     }
@@ -472,9 +560,14 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   }
 
   function openCreateModal() {
+    const suggestedTitle = new Date().toLocaleDateString(undefined, {
+      year: "numeric",
+      month: "long",
+      day: "numeric"
+    });
     modalRoot.innerHTML = `<div class="modal-backdrop"><form class="modal-card" id="create-project-form">
       <h2>Start a new project.</h2><p>Give it a name to get started.</p>
-      <label for="project-name">PROJECT NAME</label><input id="project-name" name="title" type="text" maxlength="60" placeholder="A summer to remember" autocomplete="off" required>
+      <label for="project-name">PROJECT NAME</label><input id="project-name" name="title" type="text" maxlength="60" placeholder="${escapeHtml(suggestedTitle)}" autocomplete="off" required>
       <div class="modal-actions"><button type="button" class="modal-cancel" id="cancel-create">Maybe later</button><button type="submit" class="button button-dark">Start project <span>↗</span></button></div>
     </form></div>`;
     const form = $("#create-project-form");
@@ -511,6 +604,12 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
       if (!page.backgroundColor) page.backgroundColor = "#fcfaf4";
     });
     if (!Array.isArray(currentProject.photos)) currentProject.photos = [];
+    currentProject.lastOpenedAt = new Date().toISOString();
+    currentProject.workedMs = Number(currentProject.workedMs) || 0;
+    workSessionStartedAt = Date.now();
+    saveProject(currentProject).catch(error => {
+      console.error("Could not save project open time.", error);
+    });
     currentPageIndex = 0;
     selectedItemId = null;
     galleryView.classList.add("hidden");
@@ -521,11 +620,101 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     renderEditor();
   }
 
+  function openScrapbookViewer(projectId) {
+    const project = projects.find(entry => entry.id === projectId);
+    if (!project) return;
+    currentProject = project;
+    scrapbookViewerPageIndex = 0;
+    modalRoot.innerHTML = `<div class="modal-backdrop scrapbook-viewer-backdrop">
+      <div class="scrapbook-viewer" role="dialog" aria-modal="true" aria-labelledby="scrapbook-viewer-title">
+        <header class="scrapbook-viewer-header"><h2 id="scrapbook-viewer-title">${escapeHtml(project.title || "Untitled scrapbook")}</h2><button class="scrapbook-viewer-close" id="scrapbook-viewer-close" type="button" aria-label="Close scrapbook">×</button></header>
+        <div class="scrapbook-viewer-stage">
+          <button class="scrapbook-viewer-arrow" id="scrapbook-viewer-prev" type="button" aria-label="Previous page">‹</button>
+          <div class="scrapbook-viewer-page" id="scrapbook-viewer-page"></div>
+          <button class="scrapbook-viewer-arrow" id="scrapbook-viewer-next" type="button" aria-label="Next page">›</button>
+        </div>
+        <footer class="scrapbook-viewer-footer" id="scrapbook-viewer-footer"></footer>
+      </div>
+    </div>`;
+    renderScrapbookViewer();
+    $("#scrapbook-viewer-close").addEventListener("click", () => modalRoot.innerHTML = "");
+    $("#scrapbook-viewer-prev").addEventListener("click", () => flipScrapbookPage(-1));
+    $("#scrapbook-viewer-next").addEventListener("click", () => flipScrapbookPage(1));
+    $(".scrapbook-viewer-backdrop").addEventListener("click", event => {
+      if (event.target === event.currentTarget) modalRoot.innerHTML = "";
+    });
+  }
+
+  function renderScrapbookViewer(animationClass = "") {
+    const page = currentProject?.pages?.[scrapbookViewerPageIndex];
+    if (!page) return;
+    const viewerPage = $("#scrapbook-viewer-page");
+    viewerPage.innerHTML = renderProjectCover(currentProject, scrapbookViewerPageIndex);
+    viewerPage.className = `scrapbook-viewer-page${animationClass ? ` ${animationClass}` : ""}`;
+    $("#scrapbook-viewer-prev").disabled = scrapbookViewerPageIndex === 0;
+    $("#scrapbook-viewer-next").disabled = scrapbookViewerPageIndex === currentProject.pages.length - 1;
+    $("#scrapbook-viewer-footer").innerHTML =
+      `<span>PAGE ${String(scrapbookViewerPageIndex + 1).padStart(2, "0")}</span>` +
+      currentProject.pages.map((_, index) =>
+        `<span class="scrapbook-viewer-dot${index === scrapbookViewerPageIndex ? " active" : ""}"></span>`
+      ).join("");
+  }
+
+  function flipScrapbookPage(direction) {
+    const nextIndex = scrapbookViewerPageIndex + direction;
+    if (nextIndex < 0 || nextIndex >= currentProject.pages.length) return;
+    scrapbookViewerPageIndex = nextIndex;
+    renderScrapbookViewer(direction > 0 ? "flip-next" : "flip-prev");
+  }
+
+  function accumulateProjectWork() {
+    if (!currentProject || !workSessionStartedAt) return;
+    currentProject.workedMs = (Number(currentProject.workedMs) || 0) + (Date.now() - workSessionStartedAt);
+    workSessionStartedAt = null;
+  }
+
   function currentPage() { return currentProject?.pages?.[currentPageIndex] || null; }
 
   function photoSource(project, item) {
     if (item.photoId) return project.photos?.find(photo => photo.id === item.photoId)?.src || "";
     return item.src || "";
+  }
+
+  function readSavedPageColors() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(SAVED_PAGE_COLORS_KEY) || "[]");
+      return Array.isArray(saved) ? saved.filter(color => /^#[0-9a-f]{6}$/i.test(color)).slice(0, 12) : [];
+    } catch (error) {
+      console.error("Could not read saved page colors.", error);
+      return [];
+    }
+  }
+
+  function renderSavedPageColors() {
+    const currentColor = currentPage()?.backgroundColor?.toLowerCase();
+    $("#saved-page-colors").innerHTML = readSavedPageColors().map(color =>
+      `<button class="saved-color-swatch${color.toLowerCase() === currentColor ? " selected" : ""}" type="button" data-page-color="${color}" style="--swatch:${color}" aria-label="Use saved color ${color}"></button>`
+    ).join("");
+  }
+
+  function applyPageColor(color) {
+    const page = currentPage();
+    if (!page || !/^#[0-9a-f]{6}$/i.test(color)) return;
+    page.backgroundColor = color;
+    currentProject.updatedAt = new Date().toISOString();
+    renderEditor();
+    scheduleSave();
+  }
+
+  function savePageColor() {
+    const color = currentPage()?.backgroundColor;
+    if (!color) return;
+    const saved = readSavedPageColors();
+    const normalized = color.toLowerCase();
+    const next = [normalized, ...saved.filter(entry => entry.toLowerCase() !== normalized)].slice(0, 12);
+    localStorage.setItem(SAVED_PAGE_COLORS_KEY, JSON.stringify(next));
+    renderSavedPageColors();
+    showToast("Page color saved.");
   }
 
   function renderEditor() {
@@ -534,8 +723,10 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     const page = currentPage();
     if (page && !page.backgroundColor) page.backgroundColor = "#fcfaf4";
     pageElement.style.background = page.backgroundColor || "#fcfaf4";
+    $("#page-custom-color").value = page.backgroundColor || "#fcfaf4";
     const swatches = $$(".page-color-swatch");
     swatches.forEach(swatch => swatch.classList.toggle("selected", swatch.dataset.pageColor === page.backgroundColor));
+    renderSavedPageColors();
     const items = page.items || (page.items = []);
     items.forEach(item => {
       const element = document.createElement("div");
@@ -546,6 +737,7 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
       element.style.width = `${item.width}%`;
       element.style.height = `${item.height}%`;
       if (item.type === "image") {
+        element.classList.add(`image-shape-${item.shape || "rectangle"}`);
         const image = document.createElement("img");
         image.src = photoSource(currentProject, item);
         image.alt = "Scrapbook photo";
@@ -639,6 +831,9 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
       $("#delete-element-button").textContent = item.type === "sticker" ? "⌫ Delete sticker" : "⌫ Delete text";
     } else {
       $("#selected-image-preview").src = photoSource(currentProject, item);
+      $$(".image-shape-option").forEach(button =>
+        button.classList.toggle("selected", button.dataset.imageShape === (item.shape || "rectangle"))
+      );
       const width = Math.round(item.width / 100 * pageElement.clientWidth);
       const height = Math.round(item.height / 100 * pageElement.clientHeight);
       $("#image-width").value = Math.max(80, Math.min(520, width));
@@ -782,6 +977,50 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
       addImage(button.dataset.photoId);
       modalRoot.innerHTML = "";
     }));
+    $$(".library-photo").forEach(button => button.addEventListener("contextmenu", event => {
+      event.preventDefault();
+      openPhotoContextMenu(event, button.dataset.photoId);
+    }));
+  }
+
+  function openPhotoContextMenu(event, photoId) {
+    const existingMenu = $(".photo-context-menu");
+    if (existingMenu) existingMenu.remove();
+    const menu = document.createElement("div");
+    menu.className = "photo-context-menu";
+    menu.innerHTML = `<button type="button" data-photo-delete="${escapeHtml(photoId)}">Delete photo</button>`;
+    menu.style.left = `${event.clientX}px`;
+    menu.style.top = `${event.clientY}px`;
+    document.body.append(menu);
+    const bounds = menu.getBoundingClientRect();
+    if (bounds.right > window.innerWidth) menu.style.left = `${window.innerWidth - bounds.width - 8}px`;
+    if (bounds.bottom > window.innerHeight) menu.style.top = `${window.innerHeight - bounds.height - 8}px`;
+    menu.querySelector("button").addEventListener("click", () => {
+      deletePilePhoto(photoId);
+      menu.remove();
+    });
+    const closeMenu = closeEvent => {
+      if (!menu.contains(closeEvent.target)) {
+        menu.remove();
+        document.removeEventListener("pointerdown", closeMenu);
+      }
+    };
+    document.addEventListener("pointerdown", closeMenu);
+  }
+
+  function deletePilePhoto(photoId) {
+    const photo = currentProject.photos?.find(entry => entry.id === photoId);
+    if (!photo) return;
+    if (!confirm(`Delete "${photo.name || "this photo"}" from the photo pile? It will also be removed from every page.`)) return;
+    currentProject.photos = currentProject.photos.filter(entry => entry.id !== photoId);
+    currentProject.pages.forEach(page => {
+      page.items = (page.items || []).filter(item => item.photoId !== photoId);
+    });
+    currentProject.updatedAt = new Date().toISOString();
+    renderEditor();
+    scheduleSave();
+    openPhotoLibrary();
+    showToast("Photo deleted from the pile.");
   }
 
   async function handlePhotoFiles(files) {
@@ -943,8 +1182,26 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   $("#auth-form").addEventListener("submit", handleAuthentication);
   setAuthMode("signup");
 
-  $("#account-button").addEventListener("click", signOut);
+  $("#account-button").addEventListener("click", event => {
+    event.stopImmediatePropagation();
+    const dropdown = $("#account-dropdown");
+    const isOpen = !dropdown.classList.contains("hidden");
+    dropdown.classList.toggle("hidden", isOpen);
+    $("#account-button").setAttribute("aria-expanded", String(!isOpen));
+  }, true);
+  $("#profile-logout").addEventListener("click", signOut);
+  $("#profile-username-form").addEventListener("submit", saveProfileUsername);
+  $("#profile-photo-input").addEventListener("change", saveProfilePicture);
+  document.addEventListener("click", event => {
+    if (!event.target.closest(".account-menu")) closeProfileMenu();
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") closeProfileMenu();
+  });
   $("#new-project-button").addEventListener("click", openCreateModal);
+  $("#view-scrapbook-button").addEventListener("click", () => {
+    if (currentProject) openScrapbookViewer(currentProject.id);
+  });
   $("#add-photo-button").addEventListener("click", openPhotoLibrary);
   $("#empty-add-photo").addEventListener("click", openPhotoLibrary);
   $("#add-sticker-button").addEventListener("click", addSticker);
@@ -955,17 +1212,21 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     if (!swatch) return;
     const page = currentPage();
     if (!page) return;
-    page.backgroundColor = swatch.dataset.pageColor;
-    currentProject.updatedAt = new Date().toISOString();
-    renderEditor();
-    scheduleSave();
+    applyPageColor(swatch.dataset.pageColor);
   });
+  $("#page-custom-color").addEventListener("input", event => applyPageColor(event.target.value));
+  $("#saved-page-colors").addEventListener("click", event => {
+    const swatch = event.target.closest(".saved-color-swatch");
+    if (swatch) applyPageColor(swatch.dataset.pageColor);
+  });
+  $("#save-page-color").addEventListener("click", savePageColor);
   $("#add-page-button").addEventListener("click", addPage);
   $("#add-page-top").addEventListener("click", addPage);
   $("#add-page-tile").addEventListener("click", addPage);
   $("#delete-page-button").addEventListener("click", deletePage);
   $("#back-to-gallery").addEventListener("click", async () => {
     clearTimeout(saveTimer);
+    accumulateProjectWork();
     currentProject.updatedAt = new Date().toISOString();
     try {
       await saveProject(currentProject);
@@ -1017,6 +1278,10 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   $("#delete-element-button").addEventListener("click", deleteSelected);
   $("#delete-image-button").addEventListener("click", deleteSelected);
   $("#crop-image-button").addEventListener("click", openCropModal);
+  $("#image-shape-picker").addEventListener("click", event => {
+    const option = event.target.closest(".image-shape-option");
+    if (option) updateSelected({ shape: option.dataset.imageShape });
+  });
   $("#image-width").addEventListener("input", event => {
     $("#image-width-value").textContent = `${event.target.value} px`;
     updateSelected({ width: Number(event.target.value) / pageElement.clientWidth * 100 });
@@ -1034,6 +1299,10 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
     }
   });
   document.addEventListener("keydown", event => {
+    if (modalRoot.querySelector(".scrapbook-viewer")) {
+      if (event.key === "ArrowLeft") flipScrapbookPage(-1);
+      if (event.key === "ArrowRight") flipScrapbookPage(1);
+    }
     if ((event.key === "Delete" || event.key === "Backspace") && selectedItem() && !["TEXTAREA", "INPUT"].includes(document.activeElement.tagName)) deleteSelected();
     if (event.key === "Escape" && modalRoot.firstChild) modalRoot.innerHTML = "";
   });
