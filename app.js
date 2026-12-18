@@ -1,5 +1,5 @@
 import "./config.js";
-import { createClient } from "@supabase/supabase-js";
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2.49.1";
 
 const config = window.APP_CONFIG;
 if (!config || !config.supabaseUrl || !config.publishableKey) {
