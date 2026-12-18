@@ -834,6 +834,8 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
       $$(".image-shape-option").forEach(button =>
         button.classList.toggle("selected", button.dataset.imageShape === (item.shape || "rectangle"))
       );
+      $("#image-shape-scale").value = item.shapeScale || 100;
+      $("#image-shape-scale-value").textContent = `${item.shapeScale || 100}%`;
       const width = Math.round(item.width / 100 * pageElement.clientWidth);
       const height = Math.round(item.height / 100 * pageElement.clientHeight);
       $("#image-width").value = Math.max(80, Math.min(520, width));
@@ -1280,15 +1282,52 @@ const supabase = createClient(config.supabaseUrl, config.publishableKey);
   $("#crop-image-button").addEventListener("click", openCropModal);
   $("#image-shape-picker").addEventListener("click", event => {
     const option = event.target.closest(".image-shape-option");
-    if (option) updateSelected({ shape: option.dataset.imageShape });
+    if (!option) return;
+    const item = selectedItem();
+    if (!item) return;
+    updateSelected({
+      shape: option.dataset.imageShape,
+      shapeScale: 100,
+      shapeBaseWidth: item.width,
+      shapeBaseHeight: item.height
+    });
+  });
+  $("#image-shape-scale").addEventListener("input", event => {
+    const item = selectedItem();
+    if (!item || item.type !== "image") return;
+    const scale = Number(event.target.value);
+    const baseWidth = item.shapeBaseWidth || item.width;
+    const baseHeight = item.shapeBaseHeight || item.height;
+    $("#image-shape-scale-value").textContent = `${scale}%`;
+    updateSelected({
+      width: baseWidth * scale / 100,
+      height: baseHeight * scale / 100,
+      shapeScale: scale,
+      shapeBaseWidth: baseWidth,
+      shapeBaseHeight: baseHeight
+    });
   });
   $("#image-width").addEventListener("input", event => {
     $("#image-width-value").textContent = `${event.target.value} px`;
-    updateSelected({ width: Number(event.target.value) / pageElement.clientWidth * 100 });
+    const item = selectedItem();
+    const width = Number(event.target.value) / pageElement.clientWidth * 100;
+    updateSelected({
+      width,
+      shapeScale: 100,
+      shapeBaseWidth: width,
+      shapeBaseHeight: item?.height
+    });
   });
   $("#image-height").addEventListener("input", event => {
     $("#image-height-value").textContent = `${event.target.value} px`;
-    updateSelected({ height: Number(event.target.value) / pageElement.clientHeight * 100 });
+    const item = selectedItem();
+    const height = Number(event.target.value) / pageElement.clientHeight * 100;
+    updateSelected({
+      height,
+      shapeScale: 100,
+      shapeBaseWidth: item?.width,
+      shapeBaseHeight: height
+    });
   });
   $("#zoom-out-button").addEventListener("click", () => { zoom = Math.max(.65, zoom - .1); updateZoom(); });
   $("#zoom-in-button").addEventListener("click", () => { zoom = Math.min(1.3, zoom + .1); updateZoom(); });
